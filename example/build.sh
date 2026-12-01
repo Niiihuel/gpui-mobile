@@ -397,6 +397,8 @@ build_android() {
 
     local rust_target="aarch64-linux-android"
     local ndk_abi="arm64-v8a"
+    # x86_64 host: the emulator runs x86_64 natively.
+    if [[ "$TARGET_KIND" == "emulator" ]]; then rust_target="x86_64-linux-android"; ndk_abi="x86_64"; fi
 
     local cargo_profile_flag=""
     if [[ "$PROFILE" == "release" ]]; then
