@@ -11,6 +11,7 @@
 //! `gpui_wgpu::WgpuRenderer` which drives wgpu over the Metal backend.
 
 use super::events::*;
+use super::native_text_input::TextInputView;
 use super::IosDisplay;
 use crate::fling_guard::FlingGuard;
 use crate::frame_demand::FrameDemand;
@@ -19,13 +20,16 @@ use gpui::{
     point, px, size, AnyWindowHandle, AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile,
     Bounds, Capslock, DevicePixels, DispatchEventResult, GpuSpecs, Modifiers, Pixels,
     PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, TileId, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowParams, WindowVisibility,
+    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration,
+    TextInputStateChange, TileId, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowParams, WindowVisibility,
 };
 use gpui_wgpu::{wgpu, GpuContext, WgpuContext, WgpuRenderer, WgpuSurfaceConfig};
 use objc2::encode::{Encode, Encoding, RefEncode};
+use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
-use objc2::{class, msg_send, sel};
+use objc2::{class, msg_send, sel, MainThreadMarker};
+use objc2_ui_kit::UIView;
 
 use super::cg_types::ObjcCGRect;
 use parking_lot::Mutex;
@@ -75,7 +79,7 @@ impl HasDisplayHandle for RawIosWindow {
 
 static METAL_VIEW_CLASS_REGISTERED: std::sync::Once = std::sync::Once::new();
 static VC_CLASS_REGISTERED: std::sync::Once = std::sync::Once::new();
-static TEXT_INPUT_VIEW_CLASS_REGISTERED: std::sync::Once = std::sync::Once::new();
+static LEGACY_INPUT_VIEW_CLASS_REGISTERED: std::sync::Once = std::sync::Once::new();
 
 /// Global storage for the current status bar style.
 /// 0 = default (dark content), 1 = light content.
@@ -295,11 +299,11 @@ fn register_metal_view_class() -> &'static AnyClass {
 
 /// UITextView supplies UIKit's complete UITextInput implementation, including
 /// marked text, tokenizer and UTF-16 positions required by Chinese/Japanese IMEs.
-/// Its small private document holds only the current composition; committed text
-/// is forwarded to GPUI and then removed from the native scratch buffer.
-fn register_text_input_view_class() -> &'static AnyClass {
-    TEXT_INPUT_VIEW_CLASS_REGISTERED.call_once(|| {
-        let mut decl = ClassBuilder::new(c"GPUITextInputView", class!(UITextView)).unwrap();
+/// Used only by the explicit keyboard API when no PlatformInputHandler is
+/// registered, such as the legacy callback-based mobile components.
+fn register_legacy_input_view_class() -> &'static AnyClass {
+    LEGACY_INPUT_VIEW_CLASS_REGISTERED.call_once(|| {
+        let mut decl = ClassBuilder::new(c"GPUILegacyTextInputView", class!(UITextView)).unwrap();
         decl.add_ivar::<*mut std::ffi::c_void>(c"gpui_window_ptr");
         decl.add_ivar::<usize>(c"gpui_edit_depth");
         decl.add_ivar::<Bool>(c"gpui_marked_text");
@@ -317,8 +321,8 @@ fn register_text_input_view_class() -> &'static AnyClass {
                 return;
             }
 
-            // GPUI updates may synchronously cause UIKit callbacks. Keep those
-            // nested native edits from borrowing the input handler a second time.
+            // Do not forward nested edits triggered while resetting the scratch buffer
+            // or dispatching its committed text.
             struct ForwardingGuard(*mut AnyObject);
             impl Drop for ForwardingGuard {
                 fn drop(&mut self) {
@@ -350,18 +354,9 @@ fn register_text_input_view_class() -> &'static AnyClass {
             *(*this).get_mut_ivar::<Bool>("gpui_marked_text") = Bool::new(is_marked);
             let window = &*(window_ptr as *const IosWindow);
 
-            if is_marked {
-                let selected: super::text_input::ObjcNSRange = msg_send![this, selectedRange];
-                if let Some(handler) = window.input_handler.borrow_mut().as_mut() {
-                    handler.replace_and_mark_text_in_range(
-                        None,
-                        &text_string,
-                        Some(selected.location..selected.location + selected.length),
-                    );
-                }
-                // Legacy string callbacks receive only committed text. Sending
-                // each pinyin update would otherwise append duplicate syllables.
-            } else if was_marked || !text_string.is_empty() {
+            // Legacy callbacks receive only committed text. Forwarding every
+            // preedit would append duplicate syllables.
+            if !is_marked && (was_marked || !text_string.is_empty()) {
                 // Clear before forwarding: GPUI callbacks can change focus.
                 begin_edit(this);
                 let empty: *mut AnyObject = msg_send![class!(NSString), new];
@@ -369,20 +364,7 @@ fn register_text_input_view_class() -> &'static AnyClass {
                 let _: () = msg_send![empty, release];
                 *(*this).get_mut_ivar::<usize>("gpui_edit_depth") -= 1;
 
-                if was_marked {
-                    if let Some(handler) = window.input_handler.borrow_mut().as_mut() {
-                        handler.replace_text_in_range(None, &text_string);
-                        handler.unmark_text();
-                        return;
-                    }
-                }
-                // Keep NSString alive across clearing the native document.
-                let bytes = text_string.as_bytes();
-                let committed: *mut AnyObject = msg_send![class!(NSString), alloc];
-                let committed: *mut AnyObject = msg_send![committed,
-                    initWithBytes: bytes.as_ptr().cast::<c_void>(), length: bytes.len(), encoding: 4_usize];
-                window.handle_text_input(committed);
-                let _: () = msg_send![committed, release];
+                window.dispatch_legacy_text(&text_string);
             }
         }
 
@@ -440,6 +422,7 @@ fn register_text_input_view_class() -> &'static AnyClass {
             let _: () = msg_send![empty, release];
             *(*this).get_mut_ivar::<Bool>("gpui_marked_text") = Bool::NO;
             *(*this).get_mut_ivar::<usize>("gpui_edit_depth") -= 1;
+            let _: bool = msg_send![this, resignFirstResponder];
         }
 
         unsafe extern "C" fn replace_range(
@@ -470,7 +453,7 @@ fn register_text_input_view_class() -> &'static AnyClass {
             let gpui = if native || window_ptr.is_null() {
                 None
             } else {
-                (&*(window_ptr as *const IosWindow)).selection_at_document_start()
+                crate::has_text_input_callback().then_some(false)
             };
             if let Some(at_start) = gpui {
                 return Bool::new(at_start);
@@ -536,7 +519,7 @@ fn register_text_input_view_class() -> &'static AnyClass {
                     ),
             );
             decl.add_method(
-                sel!(gpuiResetComposition),
+                sel!(gpuiEndEditing),
                 reset_composition as unsafe extern "C" fn(*mut AnyObject, Sel),
             );
             decl.add_method(
@@ -555,7 +538,7 @@ fn register_text_input_view_class() -> &'static AnyClass {
         }
         decl.register();
     });
-    class!(GPUITextInputView)
+    class!(GPUILegacyTextInputView)
 }
 
 /// Handle touch events from the GPUIMetalView
@@ -592,21 +575,23 @@ pub(crate) struct IosWindow {
     view_controller: *mut AnyObject,
     /// The Metal-backed UIView
     view: *mut AnyObject,
-    /// The hidden text input view for keyboard input
-    text_input_view: *mut AnyObject,
+    /// UIKit's editor for the currently focused GPUI input.
+    text_input_view: Retained<TextInputView>,
+    /// Responder for clients using the explicit keyboard and text callback API.
+    legacy_input_view: Retained<AnyObject>,
     /// Current bounds in pixels
     bounds: Cell<Bounds<Pixels>>,
     /// Scale factor
     scale_factor: Cell<f32>,
     /// Input handler for text input
-    input_handler: RefCell<Option<PlatformInputHandler>>,
+    input_handler: Rc<RefCell<Option<PlatformInputHandler>>>,
     /// Callback for frame requests
     /// Note: pub(super) to allow ffi.rs to access this for the display link callback
     pub(super) request_frame_callback: RefCell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
     /// Whether GPUI wants a frame; see [`FrameDemand`].
     pub(super) frame_demand: Rc<FrameDemand>,
     /// Callback for input events
-    input_callback: RefCell<Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>>,
+    input_callback: Rc<RefCell<Option<InputCallback>>>,
     /// Callback for active status changes
     active_status_callback: RefCell<Option<Box<dyn FnMut(bool)>>>,
     visibility_callback: RefCell<Option<Box<dyn FnMut(WindowVisibility)>>>,
@@ -640,9 +625,7 @@ pub(crate) struct IosWindow {
     renderer: Mutex<Option<WgpuRenderer>>,
 }
 
-// Required for raw_window_handle
-unsafe impl Send for IosWindow {}
-unsafe impl Sync for IosWindow {}
+pub(super) type InputCallback = Box<dyn FnMut(PlatformInput) -> DispatchEventResult>;
 
 impl Drop for IosWindow {
     fn drop(&mut self) {
@@ -651,11 +634,24 @@ impl Drop for IosWindow {
         // freed memory. Pointer matches the one passed to `register_with_ffi`
         // (the window lives at a stable address in a Box for its whole lifetime).
         super::ffi::deregister_window(self as *const Self);
+        self.text_input_view.detach();
+        self.cancel_legacy_responder_requests();
+        unsafe {
+            #[allow(deprecated)]
+            {
+                *(*Retained::as_ptr(&self.legacy_input_view).cast_mut())
+                    .get_mut_ivar::<*mut c_void>(GPUI_WINDOW_IVAR) = ptr::null_mut();
+            }
+            let _: bool = msg_send![&*self.legacy_input_view, resignFirstResponder];
+            let _: () = msg_send![&*self.legacy_input_view, removeFromSuperview];
+        }
     }
 }
 
 impl IosWindow {
     pub fn new(handle: AnyWindowHandle, _params: WindowParams) -> anyhow::Result<Self> {
+        let main_thread = MainThreadMarker::new()
+            .ok_or_else(|| anyhow::anyhow!("iOS windows require the main thread"))?;
         // Create the window on the main screen
         let screen = IosDisplay::main();
         let screen_bounds = screen.bounds();
@@ -731,17 +727,19 @@ impl IosWindow {
                 let _: () = msg_send![window, makeKeyAndVisible];
             }
 
-            // UIKit owns the IME composition in a native UITextView; GPUI owns
-            // the visible document.
-            let text_input_class = register_text_input_view_class();
-            let text_input_view: *mut AnyObject = msg_send![text_input_class, alloc];
-            let text_input_frame = ObjcCGRect::new(0.0, 0.0, 1.0, 1.0);
-            let text_input_view: *mut AnyObject =
-                msg_send![text_input_view, initWithFrame: text_input_frame];
-            let _: () = msg_send![text_input_view, setAlpha: 0.01_f64];
-            let _: () = msg_send![text_input_view, setUserInteractionEnabled: true];
-            let _: () = msg_send![text_input_view, setScrollEnabled: false];
-            let _: () = msg_send![view, addSubview: text_input_view];
+            let input_handler = Rc::new(RefCell::new(None));
+            let input_callback = Rc::new(RefCell::new(None));
+            let text_input_view = TextInputView::new(&input_handler, &input_callback, main_thread);
+            let metal_view = &*view.cast::<UIView>();
+            text_input_view.setFrame(metal_view.bounds());
+            metal_view.addSubview(&text_input_view);
+
+            let legacy = register_legacy_input_view_class();
+            let legacy_input_view: Retained<AnyObject> = msg_send![msg_send![legacy, alloc], initWithFrame: ObjcCGRect::new(0.0, 0.0, 1.0, 1.0)];
+            let _: () = msg_send![&*legacy_input_view, setAlpha: 0.01_f64];
+            let _: () = msg_send![&*legacy_input_view, setUserInteractionEnabled: false];
+            let _: () = msg_send![&*legacy_input_view, setScrollEnabled: false];
+            let _: () = msg_send![view, addSubview: &*legacy_input_view];
 
             // --- Initialise the wgpu renderer (Metal backend) ---------------
             let pixel_w = (screen_bounds_cg.width * scale) as i32;
@@ -753,12 +751,13 @@ impl IosWindow {
                 view_controller,
                 view,
                 text_input_view,
+                legacy_input_view,
                 bounds: Cell::new(screen_bounds),
                 scale_factor: Cell::new(scale_factor),
-                input_handler: RefCell::new(None),
+                input_handler,
                 request_frame_callback: RefCell::new(None),
                 frame_demand: Rc::new(FrameDemand::default()),
-                input_callback: RefCell::new(None),
+                input_callback,
                 active_status_callback: RefCell::new(None),
                 visibility_callback: RefCell::new(None),
                 hover_status_callback: RefCell::new(None),
@@ -865,8 +864,8 @@ impl IosWindow {
     pub(crate) fn register_with_ffi(&self) {
         super::ffi::register_window(self as *const Self);
 
-        // Set the window pointer on the view so touch events can find us,
-        // and on the text input view so keyboard input can find us.
+        // The Metal view and the legacy keyboard responder use the FFI pointer.
+        // The GPUI text responder holds weak references to its callback slots.
         unsafe {
             let window_ptr = self as *const Self as *mut std::ffi::c_void;
             #[allow(deprecated)]
@@ -875,14 +874,9 @@ impl IosWindow {
             }
             #[allow(deprecated)]
             {
-                *(*self.text_input_view).get_mut_ivar::<*mut c_void>(GPUI_WINDOW_IVAR) = window_ptr;
+                *(*Retained::as_ptr(&self.legacy_input_view).cast_mut())
+                    .get_mut_ivar::<*mut c_void>(GPUI_WINDOW_IVAR) = window_ptr;
             }
-            log::info!(
-                "GPUI iOS: Set window pointer {:p} on view {:p} and text input {:p}",
-                window_ptr,
-                self.view,
-                self.text_input_view
-            );
         }
 
         // Listen for keyboard show/hide so we can expose the keyboard height.
@@ -971,8 +965,9 @@ impl IosWindow {
         let id = if phase == gpui::TouchPhase::Started {
             // Finish the old input's composition before this contact can move
             // GPUI focus (including taps between two text fields).
+            self.text_input_view.commit_composition();
             unsafe {
-                let _: () = msg_send![self.text_input_view, unmarkText];
+                let _: () = msg_send![&*self.legacy_input_view, unmarkText];
             }
             // UIKit may reuse UITouch addresses, so assign a fresh ID per contact.
             let id = self.next_touch_id();
@@ -1053,121 +1048,90 @@ impl IosWindow {
         }
     }
 
-    /// Show the software keyboard with the specified keyboard type.
-    ///
-    /// The actual `becomeFirstResponder` call is deferred to the next run-loop
-    /// iteration via `performSelector:withObject:afterDelay:` to avoid re-entering
-    /// GPUI's event dispatch while an entity lease is active (UIKit's keyboard
-    /// presentation can synchronously trigger layout callbacks).
     pub fn show_keyboard_with_type(&self, keyboard_type: crate::KeyboardType) {
-        log::info!("GPUI iOS: Showing keyboard (type={:?})", keyboard_type);
-        unsafe {
-            use crate::KeyboardType;
-            let kb_type: isize = match keyboard_type {
-                KeyboardType::Default => 0,      // UIKeyboardTypeDefault
-                KeyboardType::EmailAddress => 7, // UIKeyboardTypeEmailAddress
-                KeyboardType::Phone => 5,        // UIKeyboardTypePhonePad
-                KeyboardType::NumberPad => 4,    // UIKeyboardTypeNumberPad
-                KeyboardType::URL => 3,          // UIKeyboardTypeURL
-                KeyboardType::Decimal => 8,      // UIKeyboardTypeDecimalPad
-            };
-            log::info!(
-                "GPUI iOS: text_input_view={:p}, setKeyboardType: {}",
-                self.text_input_view,
-                kb_type
-            );
-            if self.text_input_view.is_null() {
-                log::error!("GPUI iOS: text_input_view is NULL!");
-                return;
+        if !self.input_handler.borrow().is_some()
+            && (!self.text_input_view.has_input_field() || crate::has_text_input_callback())
+        {
+            self.text_input_view.set_keyboard_visible(false);
+            unsafe {
+                super::text_input::configure_keyboard_traits(
+                    Retained::as_ptr(&self.legacy_input_view).cast_mut(),
+                    TextInputView::native_keyboard_type(keyboard_type).0,
+                );
             }
-            super::text_input::configure_keyboard_traits(self.text_input_view, kb_type);
-            log::info!("GPUI iOS: scheduling becomeFirstResponder");
-
-            // Defer becomeFirstResponder to the next run-loop iteration.
-            let _: () = msg_send![self.text_input_view,
-                performSelector: sel!(becomeFirstResponder),
-                withObject: ptr::null::<AnyObject>(),
-                afterDelay: 0.0_f64
-            ];
-            log::info!("GPUI iOS: show_keyboard_with_type done");
+            self.set_legacy_keyboard_visible(true);
+        } else {
+            // GPUI may temporarily hold its handler during keyboard dispatch.
+            self.set_legacy_keyboard_visible(false);
+            self.text_input_view.set_keyboard_type(keyboard_type);
+            self.text_input_view.set_keyboard_visible(true);
         }
     }
 
-    /// Hide the software keyboard.
-    ///
-    /// Deferred to the next run-loop iteration (like `show_keyboard_with_type`)
-    /// to avoid re-entering GPUI event dispatch.
     pub fn hide_keyboard(&self) {
-        log::info!("GPUI iOS: Hiding keyboard");
+        self.text_input_view.set_keyboard_visible(false);
+        self.set_legacy_keyboard_visible(false);
+    }
+
+    fn cancel_legacy_responder_requests(&self) {
         unsafe {
-            let _: () = msg_send![self.text_input_view, gpuiResetComposition];
-            let _: () = msg_send![self.text_input_view,
-                performSelector: sel!(resignFirstResponder),
+            let _: () = msg_send![class!(NSObject),
+                cancelPreviousPerformRequestsWithTarget: &*self.legacy_input_view];
+        }
+    }
+
+    fn set_legacy_keyboard_visible(&self, visible: bool) {
+        self.cancel_legacy_responder_requests();
+        let selector = if visible {
+            sel!(becomeFirstResponder)
+        } else if unsafe { msg_send![&*self.legacy_input_view, isFirstResponder] } {
+            sel!(gpuiEndEditing)
+        } else {
+            return;
+        };
+        unsafe {
+            let _: () = msg_send![&*self.legacy_input_view,
+                performSelector: selector,
                 withObject: ptr::null::<AnyObject>(),
                 afterDelay: 0.0_f64
             ];
         }
     }
 
-    /// Handle text input from the software keyboard
+    /// Text injected through the host FFI follows the same focused document.
     pub fn handle_text_input(&self, text: *mut AnyObject) {
         if text.is_null() {
             return;
         }
+        let text = unsafe { &*text.cast::<objc2_foundation::NSString>() }.to_string();
+        if !self.text_input_view.insert_committed_text(&text) {
+            self.dispatch_legacy_text(&text);
+        }
+    }
 
-        unsafe {
-            // Convert NSString to Rust String
-            let utf8: *const i8 = msg_send![text, UTF8String];
-            if utf8.is_null() {
-                return;
-            }
-
-            let text_str = std::ffi::CStr::from_ptr(utf8)
-                .to_string_lossy()
-                .into_owned();
-
-            log::info!("GPUI iOS: Text input: {:?}", text_str);
-
-            // Try the global text input callback (for our TextInput components).
-            // The text is captured in PENDING_TEXT regardless of whether we also
-            // send key events below.
-            let dispatched = crate::dispatch_text_input(&text_str);
-
-            // Try the input handler (for GPUI's built-in text fields)
-            if !dispatched {
-                if let Some(handler) = self.input_handler.borrow_mut().as_mut() {
-                    handler.replace_text_in_range(None, &text_str);
-                    return;
-                }
-            }
-
-            // Send key events through GPUI's input callback.
-            // Even if dispatch_text_input captured the text, we still send key
-            // events so GPUI triggers a re-render cycle (which runs
-            // drain_pending_text and updates the UI).
-            for c in text_str.chars() {
-                let keystroke = gpui::Keystroke {
+    fn dispatch_legacy_text(&self, text: &str) {
+        // The callback updates legacy components. The key event also gives
+        // GPUI an opportunity to dispatch bindings and repaint those clients.
+        crate::dispatch_text_input(text);
+        for c in text.chars() {
+            let event = PlatformInput::KeyDown(gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke {
                     modifiers: Modifiers::default(),
                     key: c.to_string(),
                     key_char: Some(c.to_string()),
-                };
-
-                let event = PlatformInput::KeyDown(gpui::KeyDownEvent {
-                    keystroke,
-                    is_held: false,
-                    prefer_character_input: true,
-                });
-
-                if let Some(callback) = self.input_callback.borrow_mut().as_mut() {
-                    callback(event);
-                }
+                },
+                is_held: false,
+                prefer_character_input: true,
+            });
+            if let Some(callback) = self.input_callback.borrow_mut().as_mut() {
+                callback(event);
             }
         }
     }
 
     /// Handle the delete-backward action from the software keyboard.
     ///
-    /// This is called by the `GPUITextInputView` when the user taps the
+    /// This is called by the `GPUILegacyTextInputView` when the user taps the
     /// backspace key.  We dispatch a special sentinel ("\x08") through the
     /// global text input callback so the active TextInput component can
     /// remove the last character.
@@ -1192,23 +1156,6 @@ impl IosWindow {
         if let Some(callback) = self.input_callback.borrow_mut().as_mut() {
             callback(event);
         }
-    }
-
-    /// Whether the focused GPUI document has nothing before its caret, so a
-    /// repeated Backspace would have nothing left to delete.
-    ///
-    /// `None` when nobody can say: no GPUI input handler is installed and no
-    /// legacy text callback is registered, or the handler is already borrowed
-    /// by an edit in progress. A legacy callback cannot report its content, so
-    /// it answers `false` and keeps the repeat going; each extra Backspace on
-    /// an empty field is a no-op for it.
-    fn selection_at_document_start(&self) -> Option<bool> {
-        if let Ok(mut handler) = self.input_handler.try_borrow_mut() {
-            if let Some(handler) = handler.as_mut() {
-                return Some(handler.selected_text_range(false)?.range.start == 0);
-            }
-        }
-        crate::has_text_input_callback().then_some(false)
     }
 
     /// Handle a key event from an external keyboard
@@ -1266,6 +1213,9 @@ impl IosWindow {
     pub fn notify_active_status_change(&self, is_active: bool) {
         log::info!("GPUI iOS: Window active status changed to: {}", is_active);
 
+        if is_active && self.text_input_view.has_input_field() {
+            self.text_input_view.refresh_keyboard();
+        }
         if let Some(callback) = self.active_status_callback.borrow_mut().as_mut() {
             callback(is_active);
         }
@@ -1432,7 +1382,11 @@ impl PlatformWindow for IosWindow {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
+        let focus = input_handler.focus_id();
         *self.input_handler.borrow_mut() = Some(input_handler);
+        if self.text_input_view.set_input_field(focus) && focus.is_some() {
+            self.set_legacy_keyboard_visible(false);
+        }
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
@@ -1618,6 +1572,9 @@ impl PlatformWindow for IosWindow {
     }
 
     fn draw(&self, scene: &Scene) {
+        if self.text_input_view.has_input_field() {
+            self.text_input_view.refresh_keyboard();
+        }
         let mut guard = self.renderer.lock();
         if let Some(renderer) = guard.as_mut() {
             renderer.draw(scene);
@@ -1651,7 +1608,24 @@ impl PlatformWindow for IosWindow {
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
-        // iOS handles IME positioning automatically
+        // UIKit pulls caret geometry from UITextInput in view coordinates.
+        self.text_input_view.refresh_keyboard();
+    }
+
+    fn text_input_state_changed(&self, change: TextInputStateChange) {
+        self.text_input_view.state_changed(change);
+    }
+
+    fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
+        self.text_input_view.set_configuration(&configuration);
+    }
+
+    fn show_soft_keyboard(&self) {
+        self.text_input_view.set_keyboard_visible(true);
+    }
+
+    fn hide_soft_keyboard(&self) {
+        self.text_input_view.set_keyboard_visible(false);
     }
 }
 

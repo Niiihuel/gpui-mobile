@@ -233,7 +233,7 @@ pub enum KeyboardType {
 
 /// Show the software keyboard with the default keyboard type.
 ///
-/// On iOS this makes the hidden text input view the first responder.
+/// On iOS this requests first-responder status for the active text input.
 /// On Android this opens the input method editor.
 /// On unsupported platforms this is a no-op.
 pub fn show_keyboard() {
@@ -242,13 +242,16 @@ pub fn show_keyboard() {
 
 /// Show the software keyboard with a specific keyboard type.
 ///
-/// On iOS this sets the keyboard type on the text input view before
-/// making it first responder. On Android this opens the IME with the
+/// On iOS, call from the main thread. This sets the keyboard type before the
+/// text input becomes first responder. On Android this opens the IME with the
 /// appropriate input type.
 /// On unsupported platforms this is a no-op.
 pub fn show_keyboard_with_type(keyboard_type: KeyboardType) {
     #[cfg(target_os = "ios")]
     {
+        if objc2::MainThreadMarker::new().is_none() {
+            return;
+        }
         if let Some(wrapper) = ios::ffi::IOS_WINDOW_LIST.get() {
             unsafe {
                 let windows = &*wrapper.0.get();
@@ -270,12 +273,15 @@ pub fn show_keyboard_with_type(keyboard_type: KeyboardType) {
 
 /// Hide the software keyboard.
 ///
-/// On iOS this resigns first responder from the text input view.
+/// On iOS, call from the main thread to make the current text input resign.
 /// On Android this closes the input method editor.
 /// On unsupported platforms this is a no-op.
 pub fn hide_keyboard() {
     #[cfg(target_os = "ios")]
     {
+        if objc2::MainThreadMarker::new().is_none() {
+            return;
+        }
         if let Some(wrapper) = ios::ffi::IOS_WINDOW_LIST.get() {
             unsafe {
                 let windows = &*wrapper.0.get();

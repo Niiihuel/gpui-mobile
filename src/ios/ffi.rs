@@ -382,11 +382,11 @@ pub(crate) fn wake_windows() {
 
 /// Show the software keyboard.
 ///
-/// Call this when a text input field gains focus.
+/// Call this on the main thread to show the keyboard explicitly.
 /// The window_ptr should be the value returned by gpui_ios_get_window().
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_show_keyboard(window_ptr: *mut c_void) {
-    if window_ptr.is_null() {
+    if objc2::MainThreadMarker::new().is_none() || window_ptr.is_null() {
         return;
     }
 
@@ -398,11 +398,11 @@ pub extern "C" fn gpui_ios_show_keyboard(window_ptr: *mut c_void) {
 
 /// Hide the software keyboard.
 ///
-/// Call this when a text input field loses focus.
+/// Call this on the main thread to hide the keyboard explicitly.
 /// The window_ptr should be the value returned by gpui_ios_get_window().
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_hide_keyboard(window_ptr: *mut c_void) {
-    if window_ptr.is_null() {
+    if objc2::MainThreadMarker::new().is_none() || window_ptr.is_null() {
         return;
     }
 
@@ -414,13 +414,13 @@ pub extern "C" fn gpui_ios_hide_keyboard(window_ptr: *mut c_void) {
 
 /// Handle text input from the software keyboard.
 ///
-/// This is called when the user types on the keyboard.
+/// A host can inject text by calling this on the main thread.
 /// Parameters:
 /// - `window_ptr`: Pointer to the IosWindow
 /// - `text_ptr`: Pointer to NSString with the entered text
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_handle_text_input(window_ptr: *mut c_void, text_ptr: *mut c_void) {
-    if window_ptr.is_null() || text_ptr.is_null() {
+    if objc2::MainThreadMarker::new().is_none() || window_ptr.is_null() || text_ptr.is_null() {
         return;
     }
 

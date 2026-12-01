@@ -69,6 +69,9 @@ gpui = { package = "gpui-pre", version = "=0.3.14", default-features = false }
 [target.'cfg(target_os = "ios")'.dependencies]
 # Objective-C runtime
 objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSAttributedString", "NSDictionary", "NSEnumerator", "NSObject", "NSRange", "NSRunLoop", "NSString"] }
+objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "NSText", "UIEvent", "UIInteraction", "UIPasteboard", "UIResponder", "UITextInput", "UITextInputTraits", "UITextInteraction", "UIView", "UIWindow", "objc2-core-foundation"] }
 
 # Apple frameworks
 core-foundation     = "0.10"
