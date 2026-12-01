@@ -6,6 +6,8 @@ import android.net.Uri;
 import android.os.Environment;
 import android.provider.MediaStore;
 
+import androidx.core.content.FileProvider;
+
 import java.io.File;
 import java.util.ArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -36,8 +38,14 @@ public final class GpuiImagePicker {
      */
     public static String pickImage(final Activity activity, int source, int cameraFacing) {
         Intent intent;
+        File captureFile = null;
         if (source == SOURCE_CAMERA) {
             intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+            // With EXTRA_OUTPUT the camera writes the full-size photo here and returns no URI.
+            captureFile = newCaptureFile(activity);
+            Uri output = FileProvider.getUriForFile(activity, activity.getPackageName() + ".gpui.fileprovider", captureFile);
+            intent.putExtra(MediaStore.EXTRA_OUTPUT, output);
+            intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
             if (cameraFacing == CAMERA_FRONT) {
                 intent.putExtra("android.intent.extras.CAMERA_FACING", 1);
                 intent.putExtra("android.intent.extras.LENS_FACING_FRONT", 1);
@@ -51,6 +59,10 @@ public final class GpuiImagePicker {
         ArrayList<String> result = launchPicker(activity, intent);
         if (result != null && !result.isEmpty()) {
             return result.get(0);
+        }
+        if (captureFile != null && captureFile.length() > 0) {
+            // Camera honored EXTRA_OUTPUT: the photo is in our file, returned as a plain path.
+            return captureFile.getAbsolutePath();
         }
         return null;
     }
@@ -103,6 +115,13 @@ public final class GpuiImagePicker {
     }
 
     // ── Internal ─────────────────────────────────────────────────────────
+
+    /** A fresh file in the cache dir (exposed by the "camera" cache-path in file_paths.xml). */
+    private static File newCaptureFile(Activity activity) {
+        File dir = new File(activity.getCacheDir(), "camera");
+        dir.mkdirs();
+        return new File(dir, "capture-" + System.currentTimeMillis() + ".jpg");
+    }
 
     private static ArrayList<String> launchPicker(Activity activity, Intent intent) {
         CountDownLatch latch = new CountDownLatch(1);
