@@ -615,6 +615,8 @@ pub(crate) struct IosWindow {
     modifiers: Cell<Modifiers>,
     /// Stable, non-reused GPUI IDs for UIKit's live touch objects.
     active_touches: RefCell<HashMap<usize, gpui::TouchId>>,
+    /// Where each live contact began, to tell a drag (which dismisses the keyboard) from a tap.
+    touch_origins: RefCell<HashMap<usize, Point<Pixels>>>,
     next_touch_id: Cell<u64>,
     fling_guard: RefCell<FlingGuard>,
     last_pinch_scale: Cell<Option<f32>>,
@@ -770,6 +772,7 @@ impl IosWindow {
                 mouse_position: Cell::new(Point::default()),
                 modifiers: Cell::new(Modifiers::default()),
                 active_touches: RefCell::new(HashMap::new()),
+                touch_origins: RefCell::new(HashMap::new()),
                 next_touch_id: Cell::new(0),
                 fling_guard: RefCell::new(FlingGuard::new()),
                 last_pinch_scale: Cell::new(None),
@@ -981,6 +984,7 @@ impl IosWindow {
         };
 
         self.mouse_position.set(position);
+        self.dismiss_keyboard_on_drag(key, phase, position);
         if let Some(callback) = self.input_callback.borrow_mut().as_mut() {
             let event = gpui::TouchEvent {
                 id,
@@ -999,6 +1003,31 @@ impl IosWindow {
         }
         if matches!(phase, gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled) {
             self.active_touches.borrow_mut().remove(&key);
+            self.touch_origins.borrow_mut().remove(&key);
+        }
+    }
+
+    /// A contact dragged past slop while the keyboard is up scrolls content, so the
+    /// keyboard closes (UIScrollView's keyboardDismissMode `.onDrag`). Contacts that
+    /// start in the focused field are owned by UIKit and never reach this method.
+    fn dismiss_keyboard_on_drag(
+        &self,
+        key: usize,
+        phase: gpui::TouchPhase,
+        position: Point<Pixels>,
+    ) {
+        const DRAG_SLOP: f64 = 10.;
+        match phase {
+            gpui::TouchPhase::Started => {
+                self.touch_origins.borrow_mut().insert(key, position);
+            }
+            gpui::TouchPhase::Moved if self.text_input_view.keyboard_visible() => {
+                let origin = self.touch_origins.borrow().get(&key).copied();
+                if origin.is_some_and(|origin| (position - origin).magnitude() > DRAG_SLOP) {
+                    self.hide_keyboard();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1572,6 +1601,8 @@ impl PlatformWindow for IosWindow {
     }
 
     fn draw(&self, scene: &Scene) {
+        // Caret geometry is only valid once this frame's layout is painted.
+        self.text_input_view.layout_committed();
         if self.text_input_view.has_input_field() {
             self.text_input_view.refresh_keyboard();
         }

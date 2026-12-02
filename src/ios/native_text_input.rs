@@ -163,6 +163,8 @@ pub(super) struct TextInputIvars {
     configuration_changed: Cell<bool>,
     selection_changed: Cell<bool>,
     content_changed: Cell<bool>,
+    // Set with the notification flags: UIKit must read geometry only after GPUI lays the edit out.
+    layout_pending: Cell<bool>,
     native_edit: Cell<bool>,
 }
 
@@ -331,8 +333,10 @@ define_class!(
             if self.ivars().configuration_changed.replace(false) && self.isFirstResponder() {
                 self.reloadInputViews();
             }
-            let content_changed = self.ivars().content_changed.replace(false);
-            let selection_changed = self.ivars().selection_changed.replace(false);
+            // Keep the flags until the frame that lays out the edit (see `layout_committed`).
+            let laid_out = !self.ivars().layout_pending.get();
+            let content_changed = laid_out && self.ivars().content_changed.replace(false);
+            let selection_changed = laid_out && self.ivars().selection_changed.replace(false);
             if content_changed || selection_changed {
                 if let Some(delegate) = self.inputDelegate() {
                     let input = Some(ProtocolObject::from_ref(self));
@@ -808,6 +812,7 @@ impl TextInputView {
             configuration_changed: Cell::new(false),
             selection_changed: Cell::new(false),
             content_changed: Cell::new(false),
+            layout_pending: Cell::new(false),
             native_edit: Cell::new(false),
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: CGRect::ZERO] };
@@ -876,12 +881,16 @@ impl TextInputView {
                 return focused.is_some() || self.has_input_field();
             }
             self.commit_composition();
-            let return_inserts_text = matches!(
-                self.ivars().configuration.borrow().input_action,
-                TextInputAction::Enter | TextInputAction::Unspecified
-            );
-            if self.dispatch_enter() || !return_inserts_text {
-                return true;
+            let action = self.ivars().configuration.borrow().input_action;
+            let handled = self.dispatch_enter();
+            match return_key(action) {
+                // As UITextField does: Return submits and the keyboard closes; GPUI focus stays.
+                ReturnKey::Submit => {
+                    self.resignFirstResponder();
+                    return true;
+                }
+                ReturnKey::Newline if handled => return true,
+                ReturnKey::Newline => {}
             }
         }
         self.edit(|handler| handler.replace_text_in_range(None, text)) || self.has_input_field()
@@ -1054,6 +1063,10 @@ impl TextInputView {
             })
             .is_some();
         self.ivars().native_edit.set(previous);
+        if handled {
+            // UIKit moved its caret during this edit, so it must re-query once laid out.
+            self.schedule_notification(false);
+        }
         handled
     }
 
@@ -1108,8 +1121,7 @@ impl TextInputView {
             self.invalidate_session();
             if field.is_some() {
                 self.ivars().reset_responder.set(true);
-                self.ivars().content_changed.set(true);
-                self.ivars().selection_changed.set(true);
+                self.schedule_notification(true);
                 self.set_keyboard_type(KeyboardType::Default);
                 self.set_keyboard_visible(true);
             }
@@ -1143,8 +1155,7 @@ impl TextInputView {
     pub(super) fn state_changed(&self, change: TextInputStateChange) {
         match change {
             TextInputStateChange::FocusGained => {
-                self.ivars().content_changed.set(true);
-                self.ivars().selection_changed.set(true);
+                self.schedule_notification(true);
                 self.set_keyboard_visible(true);
             }
             TextInputStateChange::FocusLost => {
@@ -1157,13 +1168,48 @@ impl TextInputView {
                 if self.ivars().native_edit.get() {
                     return;
                 }
-                self.ivars().selection_changed.set(true);
-                if matches!(change, TextInputStateChange::ContentChanged) {
-                    self.ivars().content_changed.set(true);
-                }
+                self.schedule_notification(matches!(change, TextInputStateChange::ContentChanged));
                 self.refresh_keyboard();
             }
         }
+    }
+
+    /// Asks for UIKit's selection (and optionally content) notification once GPUI has laid out.
+    fn schedule_notification(&self, content: bool) {
+        let ivars = self.ivars();
+        ivars.layout_pending.set(true);
+        ivars.selection_changed.set(true);
+        if content {
+            ivars.content_changed.set(true);
+        }
+    }
+
+    /// Called after GPUI paints a frame. `bounds_for_range` reads the last painted
+    /// layout, so UIKit may only re-query caret geometry from this point on.
+    pub(super) fn layout_committed(&self) {
+        if self.ivars().layout_pending.replace(false) {
+            self.refresh_keyboard();
+        }
+    }
+
+    pub(super) fn keyboard_visible(&self) -> bool {
+        self.ivars().keyboard_desired.get()
+    }
+}
+
+/// What the return key does in a field, decided by its configured action.
+#[derive(Debug, PartialEq, Eq)]
+enum ReturnKey {
+    Newline,
+    Submit,
+}
+
+/// Only Enter (and legacy handlers that set no action) insert a line break;
+/// every other action (Done, Go, Search, Send, Next, Previous) submits.
+fn return_key(action: TextInputAction) -> ReturnKey {
+    match action {
+        TextInputAction::Unspecified | TextInputAction::Enter => ReturnKey::Newline,
+        _ => ReturnKey::Submit,
     }
 }
 
@@ -1323,4 +1369,36 @@ fn composed_character_range(text: &NSString, offset: usize) -> Option<Range<usiz
 fn checked_offset(position: usize, offset: isize, document_length: usize) -> Option<usize> {
     let position = position.checked_add_signed(offset)?;
     (position <= document_length).then_some(position)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn return_key_inserts_newlines_only_for_enter() {
+        assert_eq!(return_key(TextInputAction::Enter), ReturnKey::Newline);
+        assert_eq!(return_key(TextInputAction::Unspecified), ReturnKey::Newline);
+    }
+
+    #[test]
+    fn return_key_submits_for_every_confirm_action() {
+        for action in [
+            TextInputAction::Done,
+            TextInputAction::Go,
+            TextInputAction::Next,
+            TextInputAction::Previous,
+            TextInputAction::Search,
+            TextInputAction::Send,
+        ] {
+            assert_eq!(return_key(action), ReturnKey::Submit, "{action:?}");
+        }
+    }
+
+    #[test]
+    fn checked_range_rejects_overflow_and_out_of_document() {
+        assert_eq!(checked_range(2, 3, 5), Some(2..5));
+        assert_eq!(checked_range(2, 4, 5), None);
+        assert_eq!(checked_range(usize::MAX, 1, usize::MAX), None);
+    }
 }
